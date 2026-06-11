@@ -1,0 +1,7 @@
+# Exclude environment variables
+.env
+
+# Exclude R history and workspace files
+.Rhistory
+.RData
+.Ruserdata
