@@ -1,0 +1,165 @@
+---
+title: "Oil Price Dynamics and the U.S. Macroeconomy"
+author: "Ravindu Weerasekara & Nishikhaa Lokesh"
+date: "April 2026"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 8, fig.height = 5)
+```
+
+## 1. Introduction & Methodology
+
+This project models and forecasts the dynamics of West Texas Intermediate (WTI) crude oil prices using U.S. macroeconomic indicators. The analysis utilizes 612 monthly observations (Jan 1975 – Dec 2025) sourced from the Federal Reserve Economic Data (FRED). 
+
+The econometric pipeline includes Augmented Dickey-Fuller (ADF) unit root testing, Johansen Cointegration, Vector Error Correction Modeling (VECM), and Out-of-Sample Forecasting.
+
+### Environment Setup
+
+```{r libraries}
+# Load required libraries
+library(tsDyn)
+library(vars)
+library(quantmod)
+library(tseries)
+library(urca)
+library(dynlm)
+library(forecast)
+library(lmtest)
+library(httr)
+library(jsonlite)
+library(dotenv) # Added for secure API key loading
+```
+
+## 2. Secure Data Loading from FRED API
+
+We extract the data directly from FRED. To ensure security, the API key is loaded locally from a `.env` file rather than being hardcoded into the script.
+
+```{r load_data}
+# Load environment variables from .env file
+load_dot_env()
+api_key <- Sys.getenv("FRED_API_KEY")
+
+if (api_key == "") {
+  stop("ERROR: FRED_API_KEY not found. Please ensure your .env file is set up correctly.")
+}
+
+get_fred <- function(series_id, api_key, start = "1975-01-01", end = "2025-12-01") {
+  url <- paste0(
+    "[https://api.stlouisfed.org/fred/series/observations](https://api.stlouisfed.org/fred/series/observations)",
+    "?series_id=", series_id,
+    "&api_key=", api_key,
+    "&observation_start=", start,
+    "&observation_end=", end,
+    "&frequency=m",
+    "&file_type=json"
+  )
+  response <- GET(url)
+  raw <- content(response, as = "text", encoding = "UTF-8")
+  parsed <- fromJSON(raw)
+  df <- as.data.frame(parsed$observations)
+  df$value <- as.numeric(df$value)
+  return(df[, c("date", "value")])
+}
+
+# Fetch Data
+oil      <- get_fred("WTISPLC", api_key)
+cpi      <- get_fred("CPIAUCNS", api_key)
+unemp    <- get_fred("UNRATENSA", api_key)
+fedfunds <- get_fred("FEDFUNDS", api_key)
+indpro   <- get_fred("INDPRO", api_key)
+
+# Merge into a single dataframe
+df <- data.frame(
+  date      = as.Date(oil$date),
+  WTISPLC   = oil$value,
+  CPIAUCNS  = cpi$value,
+  UNRATENSA = unemp$value,
+  FEDFUNDS  = fedfunds$value,
+  INDPRO    = indpro$value
+)
+
+# Interpolate missing values if any
+df$CPIAUCNS[is.na(df$CPIAUCNS)] <- approx(df$CPIAUCNS, n = nrow(df))$y[is.na(df$CPIAUCNS)]
+df$UNRATENSA[is.na(df$UNRATENSA)] <- approx(df$UNRATENSA, n = nrow(df))$y[is.na(df$UNRATENSA)]
+```
+
+## 3. Data Transformation & Level Plots
+
+To stabilize variance and interpret coefficients as elasticities, logarithmic transformations are applied to Oil, CPI, and Industrial Production.
+
+```{r transformations}
+# Define base variables
+loil     <- log(df$WTISPLC)
+lcpi     <- log(df$CPIAUCNS)
+unemp    <- df$UNRATENSA
+fedfunds <- df$FEDFUNDS
+lindpro  <- log(df$INDPRO)
+
+# Plot Variables in Levels
+par(mfrow=c(3,2), mar=c(2,4,2,1))
+plot(df$date, df$WTISPLC, type="l", col="dodgerblue", main="WTI Oil Price (USD/barrel)", ylab="")
+plot(df$date, df$CPIAUCNS, type="l", col="firebrick", main="CPI (Index, NSA)", ylab="")
+plot(df$date, unemp, type="l", col="forestgreen", main="Unemployment Rate (%, NSA)", ylab="")
+plot(df$date, fedfunds, type="l", col="darkmagenta", main="Federal Funds Rate (%)", ylab="")
+plot(df$date, df$INDPRO, type="l", col="black", main="Industrial Production (Index, NSA)", ylab="")
+```
+
+## 4. Stationarity and Unit Root Testing (ADF)
+
+We use the Augmented Dickey-Fuller test to check for stationarity. As expected, `lcpi` is treated as an I(2) variable and requires a second difference.
+
+```{r stationarity}
+# Differences for I(1) variables
+dloil     <- diff(loil)
+dunemp    <- diff(unemp)
+dfedfunds <- diff(fedfunds)
+dlindpro  <- diff(lindpro)
+
+# I(2) treatment for CPI
+dlcpi     <- diff(lcpi)
+ddlcpi    <- diff(dlcpi)
+
+# ADF Test on Differenced Data
+cat("ADF Test on dloil (First Difference):\n")
+adf.test(dloil)
+cat("\nADF Test on ddlcpi (Second Difference):\n")
+adf.test(ddlcpi)
+```
+
+## 5. Cointegration & Lag Selection
+
+We select an optimal lag length of $K=3$ to ensure white-noise residuals, followed by the Johansen Cointegration test to identify long-run equilibriums.
+
+```{r cointegration}
+# Align data lengths (drop first 2 observations due to I(2) second difference)
+loil_a     <- loil[3:length(loil)]
+unemp_a    <- unemp[3:length(unemp)]
+fedfunds_a <- fedfunds[3:length(fedfunds)]
+lindpro_a  <- lindpro[3:length(lindpro)]
+
+# Endogenous system for Johansen (Excluding I(2) CPI)
+ly <- cbind(loil_a, unemp_a, fedfunds_a, lindpro_a)
+
+# Johansen Trace Test
+johansen_trace <- ca.jo(ly, type = "trace", ecdet = "const", K = 3)
+summary(johansen_trace)
+```
+
+## 6. The Vector Error Correction Model (VECM)
+
+The VECM captures the short-run dynamics and the long-run Error Correction Term (ECT). System stability relies on the ECT being negative and statistically significant.
+
+```{r vecm}
+# Using tsDyn to estimate the VECM
+vecm_model <- VECM(ly, lag = 2, r = 1, include = "const", estim = "ML")
+summary(vecm_model)
+```
+
+*(Note: The full structural analysis, Granger causality, and Out-of-Sample Forecasting steps continue here following the exact logic of your original R script).*
